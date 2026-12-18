@@ -8,9 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.media.AudioAttributes
 import android.media.AudioManager
-import android.media.RingtoneManager
 import android.media.ToneGenerator
 import android.os.Build
 import android.os.Handler
@@ -28,6 +26,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.NumberFormat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -38,7 +37,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 data class PayOption(
     val label: String,
     val apiCodes: List<String>,
-    val keywords: List<String>
+    val keywords: List<String>,
+    val isPrimary: Boolean
 )
 
 data class P2PConfig(
@@ -46,85 +46,72 @@ data class P2PConfig(
     val minVes: String,
     val payIndices: Set<Int>,
     val loopSeconds: Int,
-    val target: String,
-    val wakeLockEnabled: Boolean,
+    val targetBuy: String,
+    val targetSell: String,
     val tgEnabled: Boolean,
     val tgToken: String,
     val tgChat: String,
     val tgOnlyChange: Boolean,
-    val tgTopCount: Int,
-    val tgIncludeDetails: Boolean,
+    val tgDetailedTop3: Boolean,
     val soundEnabled: Boolean,
-    val soundTone: Int,
-    val soundVolume: Int,
     val soundUseAlarmStream: Boolean,
-    val vibrateEnabled: Boolean,
-    val vibratePattern: Int
-)
+    val vibrateEnabled: Boolean
+) {
+    fun activeTarget(): String = if (tradeType == "BUY") targetBuy else targetSell
+}
 
 data class P2PFetchResult(
     val adsJson: String,
+    val side: String,
     val topPriceStr: String,
     val topMerchant: String,
     val timestamp: String,
     val filterSummary: String,
+    val trend: String,
+    val deltaStr: String,
     val error: String
 )
 
 object P2PHelper {
 
     const val PREFS_NAME = "p2p_prefs"
+    private const val LEARNED_CODES_KEY = "learned_pay_codes"
     private const val BINANCE_P2P_URL = "https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/adv/search"
 
+    // Orden fijo para preservar compatibilidad con selecciones previas guardadas.
+    // Índices 0..6: Principales en Venezuela | Índices 7..19: Otros bancos y billeteras
     val payCatalog = listOf(
         PayOption(
             "Banco de Venezuela",
             listOf("BancoDeVenezuela", "BancoVenezuela", "Banco de Venezuela"),
-            listOf("banco de venezuela", "bancodevenezuela", "bancovenezuela", "bdv")
+            listOf("banco de venezuela", "bancodevenezuela", "bancovenezuela", "bdv"),
+            isPrimary = true
         ),
         PayOption(
             "Pago Móvil",
             listOf("PagoMovil", "PagoMovilBanPlus"),
-            listOf("pago movil", "pagomovil", "mobile payment")
+            listOf("pago movil", "pagomovil", "mobile payment"),
+            isPrimary = true
         ),
-        PayOption("Banesco", listOf("Banesco"), listOf("banesco")),
-        PayOption("Mercantil", listOf("Mercantil"), listOf("mercantil")),
-        PayOption("Provincial", listOf("Provincial", "BBVAProvincial"), listOf("provincial")),
-        PayOption("BNC", listOf("BNC", "BancoNacionalDeCredito"), listOf("bnc", "nacional de credito")),
-        PayOption("Bancamiga", listOf("Bancamiga"), listOf("bancamiga")),
-        PayOption("Banco del Tesoro", listOf("BancoDelTesoro"), listOf("tesoro")),
-        PayOption("Banco Exterior", listOf("BancoExterior"), listOf("exterior")),
-        PayOption("Banco Plaza", listOf("BancoPlaza"), listOf("banco plaza", "plaza")),
-        PayOption("Venezolano de Crédito", listOf("VenezolanoDeCredito", "BancoVenezolano"), listOf("venezolano de credito", "bvc")),
-        PayOption("Banplus", listOf("Banplus"), listOf("banplus")),
-        PayOption("Bancaribe", listOf("Bancaribe"), listOf("bancaribe")),
-        PayOption("Zelle", listOf("Zelle"), listOf("zelle")),
-        PayOption("Zinli", listOf("Zinli"), listOf("zinli")),
-        PayOption("PayPal", listOf("PayPal"), listOf("paypal")),
-        PayOption("AirTM", listOf("AirTM"), listOf("airtm")),
-        PayOption("Reserve", listOf("Reserve"), listOf("reserve")),
-        PayOption("Binance Pay", listOf("BinancePay"), listOf("binance pay", "binancepay")),
-        PayOption("Wally Tech", listOf("WallyTech", "Wally"), listOf("wally"))
-    )
+        PayOption("Banesco", listOf("Banesco"), listOf("banesco"), isPrimary = true),
+        PayOption("Mercantil", listOf("Mercantil"), listOf("mercantil"), isPrimary = true),
+        PayOption("Provincial", listOf("Provincial", "BBVAProvincial"), listOf("provincial"), isPrimary = true),
+        PayOption("BNC", listOf("BNC", "BancoNacionalDeCredito"), listOf("bnc", "nacional de credito"), isPrimary = true),
+        PayOption("Bancamiga", listOf("Bancamiga"), listOf("bancamiga"), isPrimary = true),
 
-    val toneLabels = arrayOf(
-        "Doble pitido",
-        "Pitido corto",
-        "Alarma rápida",
-        "Notificación del sistema",
-        "Alarma del sistema"
-    )
-
-    val vibrateLabels = arrayOf(
-        "Doble",
-        "Corta",
-        "Larga / Intensa"
-    )
-
-    val tgTopLabels = arrayOf(
-        "Solo Top 1",
-        "Top 3 ofertas",
-        "Top 5 ofertas"
+        PayOption("Banco del Tesoro", listOf("BancoDelTesoro"), listOf("tesoro"), isPrimary = false),
+        PayOption("Banco Exterior", listOf("BancoExterior"), listOf("exterior"), isPrimary = false),
+        PayOption("Banco Plaza", listOf("BancoPlaza"), listOf("banco plaza", "plaza"), isPrimary = false),
+        PayOption("Venezolano de Crédito", listOf("VenezolanoDeCredito", "BancoVenezolano"), listOf("venezolano de credito", "bvc"), isPrimary = false),
+        PayOption("Banplus", listOf("Banplus"), listOf("banplus"), isPrimary = false),
+        PayOption("Bancaribe", listOf("Bancaribe"), listOf("bancaribe"), isPrimary = false),
+        PayOption("Zelle", listOf("Zelle"), listOf("zelle"), isPrimary = false),
+        PayOption("Zinli", listOf("Zinli"), listOf("zinli"), isPrimary = false),
+        PayOption("PayPal", listOf("PayPal"), listOf("paypal"), isPrimary = false),
+        PayOption("AirTM", listOf("AirTM"), listOf("airtm"), isPrimary = false),
+        PayOption("Reserve", listOf("Reserve"), listOf("reserve"), isPrimary = false),
+        PayOption("Binance Pay", listOf("BinancePay"), listOf("binance pay", "binancepay"), isPrimary = false),
+        PayOption("Wally Tech", listOf("WallyTech", "Wally"), listOf("wally"), isPrimary = false)
     )
 
     private val client = OkHttpClient.Builder()
@@ -138,67 +125,81 @@ object P2PHelper {
 
     fun loadConfig(context: Context): P2PConfig {
         val p = prefs(context)
+        val savedSide = p.getString("side", "SELL") ?: "SELL"
         val savedPays = p.getStringSet("pays", setOf("0")) ?: setOf("0")
         val paySet = savedPays.mapNotNull { it.toIntOrNull() }
             .filter { it in payCatalog.indices }
             .toCollection(LinkedHashSet())
 
+        val legacyTarget = p.getString("target", "") ?: ""
+        val targetBuy = if (p.contains("target_buy")) {
+            p.getString("target_buy", "") ?: ""
+        } else if (savedSide == "BUY") {
+            legacyTarget
+        } else {
+            ""
+        }
+        val targetSell = if (p.contains("target_sell")) {
+            p.getString("target_sell", "") ?: ""
+        } else if (savedSide == "SELL") {
+            legacyTarget
+        } else {
+            ""
+        }
+
         val legacySound = p.getBoolean("sound", true)
         val legacyOnlyChange = p.getBoolean("only_change", true)
+        val legacyDetailed = p.getInt("tg_top_count", 1) > 1 || p.getBoolean("tg_detailed_top3", false)
 
         return P2PConfig(
-            tradeType = p.getString("side", "SELL") ?: "SELL",
+            tradeType = savedSide,
             minVes = p.getString("min_ves", "100000") ?: "100000",
             payIndices = paySet,
             loopSeconds = p.getInt("loop_sec", 30).coerceIn(5, 3600),
-            target = p.getString("target", "") ?: "",
-            wakeLockEnabled = p.getBoolean("wake_lock", true),
+            targetBuy = targetBuy,
+            targetSell = targetSell,
             tgEnabled = p.getBoolean("tg_enabled", true),
             tgToken = p.getString("tg_token", "") ?: "",
             tgChat = p.getString("tg_chat", "") ?: "",
             tgOnlyChange = p.getBoolean("tg_only_change", legacyOnlyChange),
-            tgTopCount = p.getInt("tg_top_count", 1).let { if (it == 3 || it == 5) it else 1 },
-            tgIncludeDetails = p.getBoolean("tg_include_details", true),
+            tgDetailedTop3 = p.getBoolean("tg_detailed_top3", legacyDetailed),
             soundEnabled = p.getBoolean("sound_enabled", legacySound),
-            soundTone = p.getInt("sound_tone", 0).coerceIn(0, toneLabels.lastIndex),
-            soundVolume = p.getInt("sound_volume", 90).coerceIn(10, 100),
             soundUseAlarmStream = p.getBoolean("sound_use_alarm_stream", false),
-            vibrateEnabled = p.getBoolean("vibrate_enabled", legacySound),
-            vibratePattern = p.getInt("vibrate_pattern", 0).coerceIn(0, vibrateLabels.lastIndex)
+            vibrateEnabled = p.getBoolean("vibrate_enabled", legacySound)
         )
     }
 
-    fun saveConfig(context: Context, cfg: P2PConfig, resetAlertIfFilterChanged: Boolean = true) {
+    fun saveConfig(context: Context, cfg: P2PConfig) {
         val p = prefs(context)
-        val filterChanged = resetAlertIfFilterChanged && (
-            p.getString("side", "SELL") != cfg.tradeType ||
-                p.getString("min_ves", "100000") != cfg.minVes.trim() ||
-                (p.getStringSet("pays", setOf("0")) ?: setOf("0")) != cfg.payIndices.map { it.toString() }.toSet() ||
-                p.getString("target", "") != cfg.target.trim()
-            )
+        val oldMinVes = p.getString("min_ves", "100000") ?: "100000"
+        val oldPays = p.getStringSet("pays", setOf("0")) ?: setOf("0")
+        val newPays = cfg.payIndices.map { it.toString() }.toSet()
+        val oldTargetBuy = p.getString("target_buy", "") ?: ""
+        val oldTargetSell = p.getString("target_sell", "") ?: ""
+
+        val commonChanged = oldMinVes != cfg.minVes.trim() || oldPays != newPays
 
         val editor = p.edit()
             .putString("side", cfg.tradeType)
             .putString("min_ves", cfg.minVes.trim())
-            .putStringSet("pays", cfg.payIndices.map { it.toString() }.toSet())
+            .putStringSet("pays", newPays)
             .putInt("loop_sec", cfg.loopSeconds.coerceIn(5, 3600))
-            .putString("target", cfg.target.trim())
-            .putBoolean("wake_lock", cfg.wakeLockEnabled)
+            .putString("target_buy", cfg.targetBuy.trim())
+            .putString("target_sell", cfg.targetSell.trim())
             .putBoolean("tg_enabled", cfg.tgEnabled)
             .putString("tg_token", cfg.tgToken.trim())
             .putString("tg_chat", cfg.tgChat.trim())
             .putBoolean("tg_only_change", cfg.tgOnlyChange)
-            .putInt("tg_top_count", cfg.tgTopCount)
-            .putBoolean("tg_include_details", cfg.tgIncludeDetails)
+            .putBoolean("tg_detailed_top3", cfg.tgDetailedTop3)
             .putBoolean("sound_enabled", cfg.soundEnabled)
-            .putInt("sound_tone", cfg.soundTone.coerceIn(0, toneLabels.lastIndex))
-            .putInt("sound_volume", cfg.soundVolume.coerceIn(10, 100))
             .putBoolean("sound_use_alarm_stream", cfg.soundUseAlarmStream)
             .putBoolean("vibrate_enabled", cfg.vibrateEnabled)
-            .putInt("vibrate_pattern", cfg.vibratePattern.coerceIn(0, vibrateLabels.lastIndex))
 
-        if (filterChanged) {
-            editor.remove("last_alerted_price")
+        if (commonChanged || oldTargetBuy != cfg.targetBuy.trim()) {
+            editor.remove("last_alerted_price_BUY")
+        }
+        if (commonChanged || oldTargetSell != cfg.targetSell.trim()) {
+            editor.remove("last_alerted_price_SELL")
         }
         editor.apply()
     }
@@ -207,18 +208,68 @@ object P2PHelper {
         val p = prefs(context)
         return P2PFetchResult(
             adsJson = p.getString("last_ads_json", "[]") ?: "[]",
+            side = p.getString("last_side", "") ?: "",
             topPriceStr = p.getString("last_top_price", "") ?: "",
             topMerchant = p.getString("last_top_merchant", "") ?: "",
             timestamp = p.getString("last_time", "") ?: "",
             filterSummary = p.getString("last_filter_summary", "") ?: "",
+            trend = p.getString("last_trend", "") ?: "",
+            deltaStr = p.getString("last_delta", "") ?: "",
             error = p.getString("last_error", "") ?: ""
         )
     }
 
-    fun selectedLabels(payIndices: Set<Int>): List<String> =
-        payIndices.sorted().filter { it in payCatalog.indices }.map { payCatalog[it].label }
+    fun shortPaySummary(payIndices: Set<Int>): String {
+        val labels = payIndices.sorted().filter { it in payCatalog.indices }.map { payCatalog[it].label }
+        return when (labels.size) {
+            0 -> "Todos los métodos"
+            1 -> labels[0]
+            else -> "${labels[0]} +${labels.size - 1}"
+        }
+    }
 
-    fun normalizeText(input: String): String =
+    fun fullPaySummary(payIndices: Set<Int>): String {
+        val labels = payIndices.sorted().filter { it in payCatalog.indices }.map { payCatalog[it].label }
+        return if (labels.isEmpty()) "Todos" else labels.joinToString(", ")
+    }
+
+    fun formatPrice(raw: String): String {
+        val clean = raw.trim()
+        val bd = clean.toBigDecimalOrNull() ?: return clean
+        val parts = bd.toPlainString().split(".")
+        val intPart = parts[0].toLongOrNull()?.let {
+            NumberFormat.getIntegerInstance(Locale.US).format(it)
+        } ?: parts[0]
+        return if (parts.size > 1 && parts[1].isNotEmpty()) "$intPart.${parts[1]}" else intPart
+    }
+
+    fun formatVes(raw: String): String {
+        val value = raw.trim().replace(",", ".").toDoubleOrNull() ?: return raw
+        val fmt = NumberFormat.getNumberInstance(Locale.US).apply {
+            maximumFractionDigits = if (value % 1.0 == 0.0) 0 else 2
+            minimumFractionDigits = 0
+        }
+        return fmt.format(value)
+    }
+
+    fun formatUsdt(raw: String): String {
+        val value = raw.trim().toDoubleOrNull() ?: return raw
+        val fmt = NumberFormat.getNumberInstance(Locale.US).apply {
+            minimumFractionDigits = 2
+            maximumFractionDigits = 2
+        }
+        return fmt.format(value)
+    }
+
+    fun formatFinishRate(raw: Double): String {
+        if (raw.isNaN() || raw <= 0.0) return ""
+        val pct = if (raw <= 1.0) raw * 100.0 else raw
+        return String.format(Locale.US, "%.1f%%", pct)
+    }
+
+    fun formatInt(value: Int): String = NumberFormat.getIntegerInstance(Locale.US).format(value)
+
+    private fun normalizeText(input: String): String =
         input.lowercase(Locale.ROOT)
             .replace("á", "a")
             .replace("é", "e")
@@ -226,6 +277,62 @@ object P2PHelper {
             .replace("ó", "o")
             .replace("ú", "u")
             .replace("ü", "u")
+
+    private fun loadLearnedCodes(context: Context): MutableMap<Int, MutableSet<String>> {
+        val map = mutableMapOf<Int, MutableSet<String>>()
+        val raw = prefs(context).getString(LEARNED_CODES_KEY, "{}") ?: "{}"
+        try {
+            val json = JSONObject(raw)
+            val keys = json.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val idx = key.toIntOrNull() ?: continue
+                if (idx !in payCatalog.indices) continue
+                val arr = json.optJSONArray(key) ?: continue
+                val codes = mutableSetOf<String>()
+                for (i in 0 until arr.length()) {
+                    val code = arr.optString(i)
+                    if (code.isNotBlank()) codes.add(code)
+                }
+                if (codes.isNotEmpty()) map[idx] = codes
+            }
+        } catch (_: Exception) {
+        }
+        return map
+    }
+
+    private fun learnPayIdentifiers(context: Context, ads: JSONArray) {
+        val learned = loadLearnedCodes(context)
+        var changed = false
+
+        for (i in 0 until ads.length()) {
+            val methods = ads.optJSONObject(i)?.optJSONObject("adv")?.optJSONArray("tradeMethods") ?: continue
+            for (m in 0 until methods.length()) {
+                val obj = methods.optJSONObject(m) ?: continue
+                val identifier = obj.optString("identifier").trim()
+                if (identifier.isEmpty()) continue
+                val combined = normalizeText(
+                    "${obj.optString("tradeMethodName")} ${obj.optString("tradeShortName")} $identifier ${obj.optString("payType")}"
+                )
+                payCatalog.forEachIndexed { idx, opt ->
+                    if (opt.keywords.any { kw -> combined.contains(normalizeText(kw)) }) {
+                        val set = learned.getOrPut(idx) { linkedSetOf() }
+                        if (set.size < 4 && set.add(identifier)) {
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+
+        if (changed) {
+            val json = JSONObject()
+            learned.forEach { (idx, codes) ->
+                json.put(idx.toString(), JSONArray().apply { codes.forEach { put(it) } })
+            }
+            prefs(context).edit().putString(LEARNED_CODES_KEY, json.toString()).apply()
+        }
+    }
 
     private fun extractMethodsText(row: JSONObject): String {
         val methods = row.optJSONObject("adv")?.optJSONArray("tradeMethods") ?: JSONArray()
@@ -282,15 +389,32 @@ object P2PHelper {
         }
     }
 
-    private fun fetchMatchingAds(cfg: P2PConfig): JSONArray {
+    private fun fetchMatchingAds(context: Context, cfg: P2PConfig): JSONArray {
         val minAmount = cfg.minVes.trim().replace(",", ".").toDoubleOrNull() ?: 0.0
-        val chosen = cfg.payIndices.sorted().filter { it in payCatalog.indices }.map { payCatalog[it] }
+        val chosenIndices = cfg.payIndices.sorted().filter { it in payCatalog.indices }
+        val chosenOptions = chosenIndices.map { payCatalog[it] }
 
-        // 1) Consulta general sin payTypes para no perder ofertas por códigos internos distintos
-        val generalAds = queryBinance(cfg.tradeType, minAmount, emptyList(), page = 1)
-        if (chosen.isEmpty()) {
-            return generalAds
+        if (chosenOptions.isEmpty()) {
+            val allAds = queryBinance(cfg.tradeType, minAmount, emptyList(), page = 1)
+            learnPayIdentifiers(context, allAds)
+            return allAds
         }
+
+        // Si ya aprendimos el identificador real de todos los métodos elegidos, hace 1 sola consulta POST
+        val learnedMap = loadLearnedCodes(context)
+        val allHaveLearned = chosenIndices.all { !learnedMap[it].isNullOrEmpty() }
+        if (allHaveLearned) {
+            val learnedCodes = chosenIndices.flatMap { learnedMap[it].orEmpty() }.distinct()
+            val fastAds = queryBinance(cfg.tradeType, minAmount, learnedCodes, page = 1)
+            if (fastAds.length() > 0) {
+                learnPayIdentifiers(context, fastAds)
+                return fastAds
+            }
+        }
+
+        // Respaldo: consulta general + filtrado OR local y aprendizaje de códigos reales
+        val generalAds = queryBinance(cfg.tradeType, minAmount, emptyList(), page = 1)
+        learnPayIdentifiers(context, generalAds)
 
         val seenAdvNos = HashSet<String>()
         val collected = mutableListOf<JSONObject>()
@@ -298,7 +422,7 @@ object P2PHelper {
         fun addIfMatches(arr: JSONArray) {
             for (i in 0 until arr.length()) {
                 val row = arr.optJSONObject(i) ?: continue
-                if (!matchesAtLeastOneMethod(row, chosen)) continue
+                if (!matchesAtLeastOneMethod(row, chosenOptions)) continue
                 val advNo = row.optJSONObject("adv")?.optString("advNo") ?: "idx_${collected.size}_$i"
                 if (seenAdvNos.add(advNo)) {
                     collected.add(row)
@@ -306,25 +430,24 @@ object P2PHelper {
             }
         }
 
-        // Modo OR: acepta cualquier oferta que cumpla con AL MENOS UNO de los métodos elegidos
         addIfMatches(generalAds)
 
-        // 2) Si hay menos de 5 coincidencias, complementa consultando con payTypes
         if (collected.size < 5) {
-            val apiCodes = chosen.flatMap { it.apiCodes }.distinct()
+            val apiCodes = chosenOptions.flatMap { it.apiCodes }.distinct()
             if (apiCodes.isNotEmpty()) {
                 try {
                     val targetedAds = queryBinance(cfg.tradeType, minAmount, apiCodes, page = 1)
+                    learnPayIdentifiers(context, targetedAds)
                     addIfMatches(targetedAds)
                 } catch (_: Exception) {
                 }
             }
         }
 
-        // 3) Si aún no hay coincidencias, revisa página 2 de la lista general y aplica OR
         if (collected.isEmpty()) {
             try {
                 val page2 = queryBinance(cfg.tradeType, minAmount, emptyList(), page = 2)
+                learnPayIdentifiers(context, page2)
                 addIfMatches(page2)
             } catch (_: Exception) {
             }
@@ -339,18 +462,16 @@ object P2PHelper {
             if (isBuy) priceA.compareTo(priceB) else priceB.compareTo(priceA)
         }
 
-        return JSONArray().apply {
-            collected.forEach { put(it) }
-        }
+        return JSONArray().apply { collected.forEach { put(it) } }
     }
 
     fun performFetchAndProcess(context: Context, cfg: P2PConfig, allowAlert: Boolean): P2PFetchResult {
         val now = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-        val labels = selectedLabels(cfg.payIndices)
-        val filterSummary = if (labels.isEmpty()) "Todos" else labels.joinToString(" | ")
+        val shortSummary = shortPaySummary(cfg.payIndices)
+        val p = prefs(context)
 
         return try {
-            val ads = fetchMatchingAds(cfg)
+            val ads = fetchMatchingAds(context, cfg)
             val savedTop = JSONArray()
             val topLimit = minOf(ads.length(), 5)
             for (i in 0 until topLimit) {
@@ -360,10 +481,13 @@ object P2PHelper {
             if (savedTop.length() == 0) {
                 val emptyResult = P2PFetchResult(
                     adsJson = "[]",
+                    side = cfg.tradeType,
                     topPriceStr = "",
                     topMerchant = "",
                     timestamp = now,
-                    filterSummary = filterSummary,
+                    filterSummary = shortSummary,
+                    trend = "",
+                    deltaStr = "",
                     error = ""
                 )
                 saveLastState(context, emptyResult)
@@ -375,20 +499,50 @@ object P2PHelper {
             val topPrice = topPriceStr.toDoubleOrNull() ?: 0.0
             val topMerchant = top.getJSONObject("advertiser").optString("nickName")
 
+            val prevKey = "prev_top_price_${cfg.tradeType}"
+            val prevPrice = p.getString(prevKey, "")?.toDoubleOrNull() ?: 0.0
+            var trend = ""
+            var deltaStr = ""
+            if (prevPrice > 0.0 && topPrice > 0.0) {
+                val diff = topPrice - prevPrice
+                when {
+                    diff > 0.0 -> {
+                        trend = "UP"
+                        deltaStr = "+${String.format(Locale.US, "%.2f", diff)}"
+                    }
+                    diff < 0.0 -> {
+                        trend = "DOWN"
+                        deltaStr = String.format(Locale.US, "%.2f", diff)
+                    }
+                    else -> {
+                        trend = "FLAT"
+                        deltaStr = ""
+                    }
+                }
+            }
+            if (topPrice > 0.0) {
+                p.edit().putString(prevKey, topPriceStr).apply()
+            }
+
             val result = P2PFetchResult(
                 adsJson = savedTop.toString(),
+                side = cfg.tradeType,
                 topPriceStr = topPriceStr,
                 topMerchant = topMerchant,
                 timestamp = now,
-                filterSummary = filterSummary,
+                filterSummary = shortSummary,
+                trend = trend,
+                deltaStr = deltaStr,
                 error = ""
             )
             saveLastState(context, result)
 
             if (allowAlert && topPrice > 0.0) {
-                val target = cfg.target.trim().replace(",", ".").toDoubleOrNull()
+                val targetRaw = cfg.activeTarget().trim().replace(",", ".")
+                val target = targetRaw.toDoubleOrNull()
                 val hitsTarget = target == null || (if (cfg.tradeType == "BUY") topPrice <= target else topPrice >= target)
-                val lastAlerted = prefs(context).getString("last_alerted_price", "") ?: ""
+                val alertKey = "last_alerted_price_${cfg.tradeType}"
+                val lastAlerted = p.getString(alertKey, "") ?: ""
                 val priceChanged = !cfg.tgOnlyChange || topPriceStr != lastAlerted
 
                 if (hitsTarget && priceChanged) {
@@ -396,21 +550,20 @@ object P2PHelper {
                         triggerSoundAndVibration(context, cfg)
                     }
                     if (cfg.tgEnabled && cfg.tgToken.isNotBlank() && cfg.tgChat.isNotBlank()) {
-                        val msg = buildTelegramMessage(cfg, savedTop, filterSummary, target, now)
+                        val msg = buildTelegramMessage(cfg, savedTop, target, now)
                         sendTelegram(cfg.tgToken, cfg.tgChat, msg)
                     }
-                    prefs(context).edit().putString("last_alerted_price", topPriceStr).apply()
+                    p.edit().putString(alertKey, topPriceStr).apply()
                 }
             }
 
             result
         } catch (e: Exception) {
-            val errResult = P2PFetchResult(
-                adsJson = prefs(context).getString("last_ads_json", "[]") ?: "[]",
-                topPriceStr = prefs(context).getString("last_top_price", "") ?: "",
-                topMerchant = prefs(context).getString("last_top_merchant", "") ?: "",
+            val prev = loadLastState(context)
+            val errResult = prev.copy(
+                side = cfg.tradeType,
                 timestamp = now,
-                filterSummary = filterSummary,
+                filterSummary = shortSummary,
                 error = e.message ?: "Error de red"
             )
             saveLastState(context, errResult)
@@ -421,10 +574,13 @@ object P2PHelper {
     private fun saveLastState(context: Context, result: P2PFetchResult) {
         prefs(context).edit()
             .putString("last_ads_json", result.adsJson)
+            .putString("last_side", result.side)
             .putString("last_top_price", result.topPriceStr)
             .putString("last_top_merchant", result.topMerchant)
             .putString("last_time", result.timestamp)
             .putString("last_filter_summary", result.filterSummary)
+            .putString("last_trend", result.trend)
+            .putString("last_delta", result.deltaStr)
             .putString("last_error", result.error)
             .apply()
     }
@@ -432,45 +588,67 @@ object P2PHelper {
     private fun buildTelegramMessage(
         cfg: P2PConfig,
         ads: JSONArray,
-        filterSummary: String,
         target: Double?,
         timestamp: String
     ): String {
-        val count = minOf(ads.length(), cfg.tgTopCount)
+        val sideLabel = if (cfg.tradeType == "BUY") "COMPRA" else "VENTA"
+        val methodsFull = fullPaySummary(cfg.payIndices)
         val sb = StringBuilder()
-        val sideLabel = if (cfg.tradeType == "BUY") "COMPRA (BUY)" else "VENTA (SELL)"
+
+        if (!cfg.tgDetailedTop3) {
+            val top = ads.getJSONObject(0)
+            val price = formatPrice(top.getJSONObject("adv").optString("price"))
+            val merchant = top.getJSONObject("advertiser").optString("nickName")
+            sb.append("USDT/VES ").append(sideLabel).append(": ").append(price).append(" VES\n")
+            sb.append(merchant).append(" • ").append(methodsFull).append(" • ").append(timestamp)
+            if (target != null) {
+                sb.append("\nObjetivo: ").append(if (cfg.tradeType == "BUY") "<=" else ">=")
+                    .append(' ').append(formatPrice(target.toString())).append(" VES")
+            }
+            return sb.toString()
+        }
+
+        val count = minOf(ads.length(), 3)
         sb.append("Binance P2P USDT/VES — ").append(sideLabel).append('\n')
         if (target != null) {
-            sb.append("Objetivo cumplido: ").append(if (cfg.tradeType == "BUY") "<=" else ">=")
-                .append(' ').append(target).append(" VES\n")
+            sb.append("Objetivo: ").append(if (cfg.tradeType == "BUY") "<=" else ">=")
+                .append(' ').append(formatPrice(target.toString())).append(" VES\n")
         }
-        sb.append("Filtros (OR): ").append(filterSummary)
+        sb.append("Filtros (OR): ").append(methodsFull)
         if (cfg.minVes.isNotBlank()) {
-            sb.append(" | Mín: ").append(cfg.minVes).append(" VES")
+            sb.append(" | Mín: ").append(formatVes(cfg.minVes)).append(" VES")
         }
         sb.append("\nHora: ").append(timestamp).append("\n\n")
 
         for (i in 0 until count) {
             val row = ads.getJSONObject(i)
             val adv = row.getJSONObject("adv")
-            val merchant = row.getJSONObject("advertiser").optString("nickName")
-            val price = adv.optString("price")
+            val advertiser = row.getJSONObject("advertiser")
+            val merchant = advertiser.optString("nickName")
+            val price = formatPrice(adv.optString("price"))
+            val minAmt = formatVes(adv.optString("minSingleTransAmount"))
+            val maxAmt = formatVes(adv.optString("maxSingleTransAmount"))
+            val avail = adv.optString("tradableQuantity").ifBlank { adv.optString("surplusAmount") }
+            val ratePct = formatFinishRate(advertiser.optDouble("monthFinishRate", 0.0))
+
             sb.append(i + 1).append(". ").append(price).append(" VES — ").append(merchant).append('\n')
+            sb.append("   Límite: ").append(minAmt).append(" – ").append(maxAmt).append(" VES\n")
+            if (avail.isNotBlank() || ratePct.isNotBlank()) {
+                val stats = listOfNotNull(
+                    if (avail.isNotBlank()) "${formatUsdt(avail)} USDT" else null,
+                    if (ratePct.isNotBlank()) "$ratePct compl." else null
+                ).joinToString(" • ")
+                sb.append("   ").append(stats).append('\n')
+            }
 
-            if (cfg.tgIncludeDetails) {
-                val minAmt = adv.optString("minSingleTransAmount")
-                val maxAmt = adv.optString("maxSingleTransAmount")
-                sb.append("   Límite: ").append(minAmt).append(" – ").append(maxAmt).append(" VES\n")
+            val methodsArr = adv.optJSONArray("tradeMethods") ?: JSONArray()
+            val methods = (0 until methodsArr.length()).mapNotNull { idx ->
+                val m = methodsArr.optJSONObject(idx) ?: return@mapNotNull null
+                m.optString("tradeShortName").ifBlank { m.optString("tradeMethodName") }.ifBlank { null }
+            }.distinct().joinToString(", ")
 
-                val methodsArr = adv.optJSONArray("tradeMethods") ?: JSONArray()
-                val methods = (0 until methodsArr.length()).mapNotNull { idx ->
-                    val m = methodsArr.optJSONObject(idx) ?: return@mapNotNull null
-                    m.optString("tradeShortName").ifBlank { m.optString("tradeMethodName") }.ifBlank { null }
-                }.distinct().joinToString(", ")
-
-                if (methods.isNotBlank()) {
-                    sb.append("   Métodos: ").append(methods).append('\n')
-                }
+            if (methods.isNotBlank()) {
+                sb.append("   Métodos: ").append(methods).append('\n')
             }
         }
         return sb.toString().trim()
@@ -516,75 +694,26 @@ object P2PHelper {
     fun triggerSoundAndVibration(context: Context, cfg: P2PConfig) {
         if (cfg.soundEnabled) {
             try {
-                if (cfg.soundTone in 0..2) {
-                    val stream = if (cfg.soundUseAlarmStream) {
-                        AudioManager.STREAM_ALARM
-                    } else {
-                        AudioManager.STREAM_NOTIFICATION
-                    }
-                    val tone = when (cfg.soundTone) {
-                        1 -> ToneGenerator.TONE_PROP_BEEP
-                        2 -> ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD
-                        else -> ToneGenerator.TONE_PROP_BEEP2
-                    }
-                    val duration = when (cfg.soundTone) {
-                        1 -> 220
-                        2 -> 600
-                        else -> 380
-                    }
-                    val tg = ToneGenerator(stream, cfg.soundVolume.coerceIn(10, 100))
-                    tg.startTone(tone, duration)
-                    mainHandler.postDelayed({
-                        try {
-                            tg.release()
-                        } catch (_: Exception) {
-                        }
-                    }, duration + 300L)
+                val stream = if (cfg.soundUseAlarmStream) {
+                    AudioManager.STREAM_ALARM
                 } else {
-                    val type = if (cfg.soundTone == 4) {
-                        RingtoneManager.TYPE_ALARM
-                    } else {
-                        RingtoneManager.TYPE_NOTIFICATION
-                    }
-                    val uri = RingtoneManager.getDefaultUri(type)
-                        ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                    if (uri != null) {
-                        val ringtone = RingtoneManager.getRingtone(context.applicationContext, uri)
-                        ringtone?.let {
-                            it.audioAttributes = AudioAttributes.Builder()
-                                .setUsage(
-                                    if (cfg.soundUseAlarmStream || cfg.soundTone == 4) {
-                                        AudioAttributes.USAGE_ALARM
-                                    } else {
-                                        AudioAttributes.USAGE_NOTIFICATION
-                                    }
-                                )
-                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                                .build()
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                                it.volume = cfg.soundVolume.coerceIn(10, 100) / 100f
-                            }
-                            it.play()
-                            mainHandler.postDelayed({
-                                try {
-                                    if (it.isPlaying) it.stop()
-                                } catch (_: Exception) {
-                                }
-                            }, 3000L)
-                        }
-                    }
+                    AudioManager.STREAM_NOTIFICATION
                 }
+                val tg = ToneGenerator(stream, 90)
+                tg.startTone(ToneGenerator.TONE_PROP_BEEP2, 360)
+                mainHandler.postDelayed({
+                    try {
+                        tg.release()
+                    } catch (_: Exception) {
+                    }
+                }, 600L)
             } catch (_: Exception) {
             }
         }
 
         if (cfg.vibrateEnabled) {
             try {
-                val pattern = when (cfg.vibratePattern) {
-                    1 -> longArrayOf(0, 180)
-                    2 -> longArrayOf(0, 500, 150, 500)
-                    else -> longArrayOf(0, 220, 120, 220)
-                }
+                val pattern = longArrayOf(0, 220, 120, 220)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
                     vm.defaultVibrator.vibrate(VibrationEffect.createWaveform(pattern, -1))
@@ -618,6 +747,12 @@ class P2PMonitorService : Service() {
 
         @Volatile
         var isRunning: Boolean = false
+
+        @Volatile
+        var isFetching: Boolean = false
+
+        @Volatile
+        var nextFetchAtMs: Long = 0L
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -627,14 +762,14 @@ class P2PMonitorService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private lateinit var notificationManager: NotificationManager
 
-    private val loopRunnable = Runnable { runFetchCycle() }
+    private val scheduledTickRunnable = Runnable { runFetchCycle(allowAlert = true) }
 
     override fun onCreate() {
         super.onCreate()
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         createNotificationChannel()
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "P2PTracker::MonitorWakeLock").apply {
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "P2PTracker::FetchWakeLock").apply {
             setReferenceCounted(false)
         }
     }
@@ -648,17 +783,16 @@ class P2PMonitorService : Service() {
             ACTION_RELOAD -> {
                 if (isRunning) {
                     val cfg = P2PHelper.loadConfig(this)
-                    ensureForeground("Actualizando ajustes (${cfg.loopSeconds}s)...", "")
-                    syncWakeLock(cfg)
-                    handler.removeCallbacks(loopRunnable)
-                    handler.post(loopRunnable)
+                    ensureForeground("Actualizando (${cfg.loopSeconds}s)...", "")
+                    handler.removeCallbacks(scheduledTickRunnable)
+                    runFetchCycle(allowAlert = false)
                 }
                 return START_STICKY
             }
             ACTION_CHECK_NOW -> {
                 if (isRunning) {
-                    handler.removeCallbacks(loopRunnable)
-                    handler.post(loopRunnable)
+                    handler.removeCallbacks(scheduledTickRunnable)
+                    runFetchCycle(allowAlert = false)
                 }
                 return START_STICKY
             }
@@ -666,69 +800,75 @@ class P2PMonitorService : Service() {
                 val cfg = P2PHelper.loadConfig(this)
                 isRunning = true
                 ensureForeground(
-                    "Monitoreando USDT/VES (${cfg.tradeType})",
-                    "Intervalo: ${cfg.loopSeconds}s • Iniciando..."
+                    "Monitoreando USDT/VES (${if (cfg.tradeType == "BUY") "COMPRA" else "VENTA"})",
+                    "Cada ${cfg.loopSeconds}s • Iniciando..."
                 )
-                syncWakeLock(cfg)
+                handler.removeCallbacks(scheduledTickRunnable)
                 sendBroadcastUpdate()
-                handler.removeCallbacks(loopRunnable)
-                handler.post(loopRunnable)
+                runFetchCycle(allowAlert = true)
                 return START_STICKY
             }
         }
     }
 
-    private fun runFetchCycle() {
+    private fun runFetchCycle(allowAlert: Boolean) {
         if (!isRunning) return
         if (!inFlight.compareAndSet(false, true)) return
 
+        isFetching = true
+        nextFetchAtMs = 0L
+        sendBroadcastUpdate()
+
         val cfg = P2PHelper.loadConfig(this)
-        syncWakeLock(cfg)
+        acquireWakeLock()
 
         executor.execute {
             try {
-                val result = P2PHelper.performFetchAndProcess(this, cfg, allowAlert = true)
+                val result = P2PHelper.performFetchAndProcess(this, cfg, allowAlert = allowAlert)
+                val sideLabel = if (cfg.tradeType == "BUY") "COMPRA" else "VENTA"
                 val notifTitle: String
                 val notifBody: String
 
                 if (result.error.isNotBlank()) {
-                    notifTitle = "USDT/VES — Error de consulta"
+                    notifTitle = "USDT/VES — Error"
                     notifBody = "${result.error} • Reintento en ${cfg.loopSeconds}s"
                 } else if (result.topPriceStr.isBlank()) {
-                    notifTitle = "USDT/VES (${cfg.tradeType}) — Sin ofertas"
+                    notifTitle = "USDT/VES ($sideLabel) — Sin ofertas"
                     notifBody = "${result.filterSummary} • ${result.timestamp}"
                 } else {
-                    notifTitle = "${result.topPriceStr} VES (${cfg.tradeType})"
+                    notifTitle = "${P2PHelper.formatPrice(result.topPriceStr)} VES ($sideLabel)"
                     notifBody = "${result.topMerchant} • ${result.filterSummary} • ${result.timestamp}"
                 }
 
                 if (isRunning) {
                     updateNotification(notifTitle, notifBody)
                 }
-                sendBroadcastUpdate()
             } finally {
+                releaseWakeLock()
+                isFetching = false
                 inFlight.set(false)
                 handler.post {
                     if (isRunning) {
                         val nextCfg = P2PHelper.loadConfig(this)
-                        handler.removeCallbacks(loopRunnable)
-                        handler.postDelayed(loopRunnable, nextCfg.loopSeconds * 1000L)
+                        val delayMs = nextCfg.loopSeconds * 1000L
+                        nextFetchAtMs = System.currentTimeMillis() + delayMs
+                        handler.removeCallbacks(scheduledTickRunnable)
+                        handler.postDelayed(scheduledTickRunnable, delayMs)
+                    } else {
+                        nextFetchAtMs = 0L
                     }
+                    sendBroadcastUpdate()
                 }
             }
         }
     }
 
-    private fun syncWakeLock(cfg: P2PConfig) {
-        val wl = wakeLock ?: return
+    private fun acquireWakeLock() {
         try {
-            if (cfg.wakeLockEnabled) {
-                if (!wl.isHeld) {
-                    val timeoutMs = (cfg.loopSeconds * 3000L).coerceAtLeast(30 * 60_000L)
-                    wl.acquire(timeoutMs)
+            wakeLock?.let {
+                if (!it.isHeld) {
+                    it.acquire(60_000L)
                 }
-            } else {
-                releaseWakeLock()
             }
         } catch (_: Exception) {
         }
@@ -743,6 +883,8 @@ class P2PMonitorService : Service() {
 
     private fun stopMonitoring() {
         isRunning = false
+        isFetching = false
+        nextFetchAtMs = 0L
         handler.removeCallbacksAndMessages(null)
         releaseWakeLock()
         sendBroadcastUpdate()
@@ -827,6 +969,8 @@ class P2PMonitorService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        isFetching = false
+        nextFetchAtMs = 0L
         handler.removeCallbacksAndMessages(null)
         releaseWakeLock()
         try {
